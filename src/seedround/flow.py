@@ -40,7 +40,8 @@ class Desk:
     def __init__(self, root):
         directory = Path(root)
         self.catalog = Catalog(directory/'field.db',self.compile)
-        self.receipts = Receipts(directory/'service.db')
+        self.receipts = Receipts(directory/'service.db',
+                                  generation_guard=self.catalog.is_recalled_generation)
 
     @staticmethod
     def compile(items, settings, previous, pending):

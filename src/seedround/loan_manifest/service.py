@@ -57,8 +57,14 @@ def previous(sql, trial):
 
 
 class Receipts:
-    def __init__(self, area):
+    def __init__(self, area, generation_guard=None):
         self.data = Files(area)
+        # Optional callable ``epoch -> bool`` telling whether a recall-bearing
+        # release has since advanced past that activation generation.
+        self.generation_guard = generation_guard
+
+    def _generation_blocked(self, epoch):
+        return bool(self.generation_guard is not None and self.generation_guard(epoch))
 
     def save(self, request, channel, reply):
         payload = {'run':request.request_id,'version':request.version,'epoch':request.epoch,**reply}
@@ -71,6 +77,10 @@ class Receipts:
 
     def replay(self, request):
         with self.data.access() as sql:
+            if self._generation_blocked(request.epoch):
+                # A recalled old generation is no longer readable; callers
+                # re-evaluate against the active generation instead.
+                return None
             return previous(sql,request)
 
     def record_outcome(self, payload):
@@ -112,6 +122,10 @@ class Receipts:
             old = document(db,epoch,ticket)
             if old is None:
                 raise Missing('RUN_NOT_FOUND')
+        if self._generation_blocked(epoch):
+            # A concurrent recall release has superseded this generation: the
+            # old receipt must not be read out, just like a missing run.
+            raise Missing('RUN_NOT_FOUND')
         moment, lane, digest, data = old
         return {'at':moment,'route':lane,'run':ticket,'epoch':epoch,'response':json.loads(data)}
 

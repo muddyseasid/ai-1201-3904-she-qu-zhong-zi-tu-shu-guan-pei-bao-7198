@@ -51,6 +51,54 @@ def head(stream):
     return stream.execute('SELECT offset,content FROM stream ORDER BY offset DESC LIMIT 1').fetchone() or (0,0)
 
 
+def prohibited_kinds(policy):
+    guard = policy.get('guard') if isinstance(policy, dict) else None
+    if not isinstance(guard, dict):
+        return frozenset()
+    kinds = set()
+    for item in guard.get('prohibited', []) or []:
+        if isinstance(item, str) and item.strip():
+            kinds.add(item.strip())
+    return frozenset(kinds)
+
+
+def recall_findings(change, rules, previous_rules, future):
+    """Detect recall-bearing content in a published changeset.
+
+    A release carries a recall when it publishes a kit whose components use a
+    kind banned by the guard rules active for the release, or when it widens
+    the prohibited list to kinds already used by catalog kits. Such a release
+    advances the activation epoch and marks the older generation's receipts as
+    unreadable.
+    """
+    banned = prohibited_kinds(rules)
+    findings = []
+    for key in sorted(change.records):
+        item = change.records[key]
+        attributes = item.get('attributes') if isinstance(item, dict) else None
+        components = attributes.get('components', []) if isinstance(attributes, dict) else []
+        if not isinstance(components, list):
+            continue
+        for position, part in enumerate(components):
+            if isinstance(part, dict) and isinstance(part.get('kind'), str) and part['kind'] in banned:
+                findings.append({'key': key, 'kind': part['kind'], 'position': position})
+    old_banned = prohibited_kinds(previous_rules)
+    newly_banned = banned - old_banned
+    if newly_banned:
+        used = set()
+        for row in future.values():
+            attributes = row.get('attributes', {}) if isinstance(row, dict) else {}
+            components = attributes.get('components', []) if isinstance(attributes, dict) else []
+            if not isinstance(components, list):
+                continue
+            for part in components:
+                if isinstance(part, dict) and part.get('kind') in newly_banned:
+                    used.add(part['kind'])
+        for kind in sorted(used):
+            findings.append({'key': '*policy*', 'kind': kind, 'position': -1})
+    return findings
+
+
 def verify(stream, body):
     offset, version = head(stream)
     if integer(body.get('expected_epoch'), 'expected_epoch') != offset:
@@ -118,16 +166,23 @@ class Catalog:
                 raise ContractError('CATALOG_CAPACITY')
             rules = mapping(body.get('policy',previous['rules']), 'publisher policy')
             search = self.project(future,rules,previous['search'],change.records.keys() | change.removed.keys())
+            recall_hits = recall_findings(change, rules, previous.get('rules', {}), future)
             cache = dict(source=future,stamp=stamp,rules=rules,search=search)
             digest = fingerprint(cache)
-            response = {'version':version,'epoch':existing,'digest':digest,'rejected':change.rejected}
+            response = {'version':version,'epoch':existing,'digest':digest,'rejected':change.rejected,
+                        'recall': bool(recall_hits)}
             if digest == previous_digest:
                 return response | {'unchanged': True}
             clerk = identifier(body.get('operator','desk'), 'clerk')
             edition = stream.execute("SELECT coalesce(max(content),0)+1 FROM stream WHERE kind='publish'").fetchone()[0]
             stream.execute('INSERT OR IGNORE INTO content_cache VALUES (?,?)', (digest, encoded(cache)))
-            epoch = emit(stream,'publish',edition,clerk,dict(digest=digest,parent=version))
-            return response | dict(version=edition,epoch=epoch,accepted=len(change.records),removed=len(change.removed))
+            event = dict(digest=digest,parent=version)
+            if recall_hits:
+                event['recall'] = True
+                event['recall_findings'] = recall_hits[:20]
+            epoch = emit(stream,'publish',edition,clerk,event)
+            return response | dict(version=edition,epoch=epoch,accepted=len(change.records),removed=len(change.removed),
+                                   recall_findings=recall_hits[:20])
 
     def restore(self, body):
         version = integer(body.get('version'),'rollback edition',1)
@@ -166,3 +221,18 @@ class Catalog:
             state, parent, digest = content(stream, version)
         return dict(version=version,parent=parent,digest=digest,records=len(state['source']),
                     tombstones=len(state['stamp'].keys() - state['source'].keys()))
+
+    def recall_epochs(self):
+        """Activation epochs (stream offsets) of releases that carried recalls."""
+        with self.database.begin() as stream:
+            rows = stream.execute(
+                "SELECT offset, detail FROM stream WHERE kind='publish' ORDER BY offset").fetchall()
+        return [offset for offset, detail in rows if json.loads(detail).get('recall')]
+
+    def is_recalled_generation(self, epoch):
+        """True when a recall-bearing release activated after ``epoch``.
+
+        Receipts written under an older activation generation must not be read
+        out once a concurrent recall release has advanced the head.
+        """
+        return any(recall_epoch > epoch for recall_epoch in self.recall_epochs())

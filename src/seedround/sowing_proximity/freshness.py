@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from math import exp2
 
-from ..model import integer, number
+from ..model import encoded, integer, number
 from .contracts import Cohort, observation_value
 
 
@@ -28,22 +28,62 @@ def pick_route(request, observations, limits):
     return Cohort()
 
 
+_SOURCE_ID_FIELDS = ('source', 'origin', 'station', 'site', 'reporter', 'device', 'node', 'id')
+
+
+def _payload_key(item):
+    try:
+        return encoded(item)
+    except (TypeError, ValueError):
+        return repr(item)
+
+
+def _reading_identity(item):
+    """Stable identity of a reporting source, independent of list order."""
+    for field in _SOURCE_ID_FIELDS:
+        tag = item.get(field)
+        if isinstance(tag, str) and tag.strip():
+            return f'{field}={tag.strip()}'
+        if type(tag) is int:
+            return f'{field}={tag}'
+    return 'payload=' + _payload_key(item)
+
+
 def latest_authorized(value, request):
-    if not isinstance(value,list):
+    """Select the authoritative clock stamp for ``request.at``.
+
+    A plain mapping is the single-source shape and is passed through unchanged
+    (validation happens in :func:`observation_value`). A list holds readings
+    from several community stations: the highest ``(priority, observed_at)``
+    wins. When multiple sources share the same level and instant but report
+    conflicting payloads, the clash is resolved with a total, order-independent
+    tie-break (stable source identity, then canonical payload) instead of
+    collapsing every candidate to the degraded baseline. Shuffling the input
+    list therefore never changes the returned stamp.
+    """
+    if not isinstance(value, list):
         return value
     eligible = []
     for item in value:
-        if not isinstance(item,dict):
+        if not isinstance(item, dict):
             continue
         when = item.get('observed_at')
-        priority = item.get('priority',0)
-        if type(when) is int and when<=request.at and type(priority) is int:
-            eligible.append((when,priority,item))
+        priority = item.get('priority', 0)
+        if type(when) is int and type(priority) is int and when <= request.at:
+            eligible.append((when, priority, item))
     if not eligible:
         return None
-    best_time, highest,_ = max(eligible,key=lambda sample:sample[:2])
-    top = [sample for when,priority,sample in eligible if (when,priority)==(best_time,highest)]
-    return top[0] if all(sample==top[0] for sample in top) else None
+    top_when, top_priority = max((when, priority) for when, priority, _ in eligible)
+    tied = [item for when, priority, item in eligible
+            if when == top_when and priority == top_priority]
+    distinct = []
+    for item in tied:
+        if item not in distinct:
+            distinct.append(item)
+    if len(distinct) == 1:
+        return distinct[0]
+    winner = min(tied, key=lambda item: (_reading_identity(item), _payload_key(item)))
+    return winner
 
 
 def weight(row, request, cohort, policy, limits):
